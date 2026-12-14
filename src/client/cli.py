@@ -15,6 +15,7 @@ from uuid import UUID
 import httpx
 from pydantic import ValidationError
 
+from common.logs import format_logs_text, format_repairs_text
 from common.models import ErrorEnvelope, ObjectList, ObjectMetadata
 
 OBJECTS = "/api/v1/objects"
@@ -98,6 +99,27 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("list", help="list objects")
     commands.add_parser("health", help="check controller readiness")
     commands.add_parser("status", help="show worker health, missing replicas, and repair state")
+
+    logs_cmd = commands.add_parser("logs", help="view and print persisted SQLite event logs")
+    logs_cmd.add_argument("--limit", type=int, default=100, help="maximum log entries to return (default: 100)")
+    logs_cmd.add_argument("--level", help="filter by level (INFO, WARNING, ERROR)")
+    logs_cmd.add_argument("--event-type", help="filter by event type (e.g. CHUNK_REPAIRED, DOWNLOAD_COMPLETED)")
+    logs_cmd.add_argument("--object-id", type=UUID, help="filter by object ID")
+    logs_cmd.add_argument("--chunk-id", type=UUID, help="filter by chunk ID")
+    logs_cmd.add_argument("--worker", help="filter by worker ID (e.g. worker1)")
+    logs_cmd.add_argument("--component", help="filter by component substring")
+    logs_cmd.add_argument("--include-workers", action="store_true",
+                          help="also include live worker SQLite logs merged chronologically")
+    logs_cmd.add_argument("--format", choices=("text", "json"), default="text",
+                          help="output format (default: text)")
+
+    repairs_cmd = commands.add_parser("repairs", help="view and print persisted SQLite chunk repair records")
+    repairs_cmd.add_argument("--limit", type=int, default=100, help="maximum repair records to return (default: 100)")
+    repairs_cmd.add_argument("--object-id", type=UUID, help="filter by object ID")
+    repairs_cmd.add_argument("--chunk-id", type=UUID, help="filter by chunk ID")
+    repairs_cmd.add_argument("--worker", help="filter by source or destination worker ID")
+    repairs_cmd.add_argument("--format", choices=("text", "json"), default="text",
+                             help="output format (default: text)")
     return cli
 
 
@@ -124,12 +146,18 @@ def download_object(client: httpx.Client, path: str, output: Path, expected_hash
         raise ClientError(f"Output already exists: {output}")
     size = 0
     digest = sha256()
+    result: dict = {"path": str(output), "size_bytes": 0, "sha256": ""}
     with client.stream("GET", path, headers={"Accept-Encoding": "identity"}) as response:
         expect(response, 200)
         length = response.headers.get("Content-Length", "")
         if re.fullmatch(r"[0-9]{1,19}", length) is None:
             raise ClientError("Download response has an invalid Content-Length")
         expected_size = int(length)
+        used_repaired_hdr = response.headers.get("X-Download-Used-Repaired-Chunk")
+        summary_hdr = response.headers.get("X-Download-Summary")
+        log_id_hdr = response.headers.get("X-Download-Log-ID")
+        sources_hdr = response.headers.get("X-Download-Chunk-Sources")
+        truncated_hdr = response.headers.get("X-Download-Chunk-Sources-Truncated")
         with NamedTemporaryFile(dir=output.parent, prefix=".object-download-", delete_on_close=False) as temporary:
             for block in response.iter_bytes(chunk_size=BLOCK_SIZE):
                 size += len(block)
@@ -145,7 +173,22 @@ def download_object(client: httpx.Client, path: str, output: Path, expected_hash
             temporary.flush()
             # Publish the verified file atomically and refuse an existing destination.
             os.link(temporary.name, output)
-    return {"path": str(output), "size_bytes": size, "sha256": actual_hash}
+        result["size_bytes"] = size
+        result["sha256"] = actual_hash
+        if used_repaired_hdr is not None:
+            result["used_repaired_chunks"] = used_repaired_hdr.lower() == "true"
+        if summary_hdr is not None:
+            result["message"] = summary_hdr
+        if log_id_hdr is not None and log_id_hdr.isdigit():
+            result["download_log_id"] = int(log_id_hdr)
+        if sources_hdr is not None:
+            try:
+                result["chunk_sources"] = json.loads(sources_hdr)
+            except ValueError:
+                pass
+        elif truncated_hdr == "true":
+            result["chunk_sources_truncated"] = True
+    return result
 
 
 def json_response(response: httpx.Response) -> dict:
@@ -181,6 +224,32 @@ def execute(client: httpx.Client, args: argparse.Namespace) -> dict:
             return json_response(client.get("/health/ready"))
         case "status":
             return json_response(client.get("/api/v1/admin/status"))
+        case "logs":
+            params: dict[str, str | int | bool] = {"limit": args.limit}
+            if args.level:
+                params["level"] = args.level
+            if args.event_type:
+                params["event_type"] = args.event_type
+            if args.object_id:
+                params["object_id"] = str(args.object_id)
+            if args.chunk_id:
+                params["chunk_id"] = str(args.chunk_id)
+            if args.worker:
+                params["worker_id"] = args.worker
+            if args.component:
+                params["component"] = args.component
+            if args.include_workers:
+                params["include_workers"] = True
+            return json_response(client.get("/api/v1/admin/logs", params=params))
+        case "repairs":
+            params = {"limit": args.limit}
+            if args.object_id:
+                params["object_id"] = str(args.object_id)
+            if args.chunk_id:
+                params["chunk_id"] = str(args.chunk_id)
+            if args.worker:
+                params["worker_id"] = args.worker
+            return json_response(client.get("/api/v1/admin/repairs", params=params))
     raise AssertionError("Unknown client command")
 
 
@@ -188,7 +257,13 @@ def main(argv: list[str] | None = None, *, transport: httpx.BaseTransport | None
     args = parser().parse_args(argv)
     try:
         with httpx.Client(base_url=args.url, timeout=args.timeout, trust_env=False, transport=transport) as client:
-            output = json.dumps(execute(client, args), indent=2, allow_nan=False)
+            result = execute(client, args)
+            if args.command == "logs" and args.format == "text":
+                output = format_logs_text(result.get("logs", []))
+            elif args.command == "repairs" and args.format == "text":
+                output = format_repairs_text(result.get("repairs", []))
+            else:
+                output = json.dumps(result, indent=2, allow_nan=False)
     except ValidationError:
         print("Error: controller response does not match the API contract", file=sys.stderr)
         return 1

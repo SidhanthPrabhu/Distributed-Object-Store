@@ -12,6 +12,7 @@ from threading import RLock
 from uuid import UUID, uuid4
 
 from common.errors import APIError
+from common.logs import emit_console
 from common.models import (
     ChunkMetadata, ChunkReceipt, Checksum, ObjectMetadata, ObjectSummary, TombstoneReceipt,
     WorkerHeartbeat, WorkerRegistration,
@@ -100,6 +101,38 @@ CREATE TABLE IF NOT EXISTS placement_rotation (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1), cursor INTEGER NOT NULL
 );
 INSERT OR IGNORE INTO placement_rotation VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS event_logs (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    object_id TEXT,
+    chunk_id TEXT,
+    worker_id TEXT,
+    source_worker_id TEXT,
+    destination_worker_id TEXT,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS event_logs_timestamp ON event_logs(timestamp DESC, log_id DESC);
+CREATE INDEX IF NOT EXISTS event_logs_event_type ON event_logs(event_type);
+CREATE INDEX IF NOT EXISTS event_logs_chunk_id ON event_logs(chunk_id);
+CREATE INDEX IF NOT EXISTS event_logs_object_id ON event_logs(object_id);
+CREATE INDEX IF NOT EXISTS event_logs_worker_id ON event_logs(worker_id);
+CREATE TABLE IF NOT EXISTS chunk_repairs (
+    repair_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chunk_id TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    source_worker_id TEXT,
+    destination_worker_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    operation_sequence INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    repaired_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunk_repairs_lookup ON chunk_repairs(chunk_id, destination_worker_id, repair_id DESC);
+CREATE INDEX IF NOT EXISTS chunk_repairs_object ON chunk_repairs(object_id, repair_id DESC);
 """
 
 
@@ -124,15 +157,22 @@ class MetadataStore:
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2):
+            if version not in (0, 1, 2, 3):
                 raise RuntimeError("Unsupported controller schema version")
             self._db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA
-                                   + "\nPRAGMA user_version = 2;\nCOMMIT;")
+                                   + "\nPRAGMA user_version = 3;\nCOMMIT;")
             with self.transaction() as db:
                 db.execute("UPDATE counters SET epoch = epoch + 1 WHERE singleton = 1")
                 self.epoch = db.execute("SELECT epoch FROM counters").fetchone()[0]
                 # A persisted timestamp never proves reachability in a new process.
                 db.execute("UPDATE workers SET state = 'RECONCILING'")
+            self.log_event(
+                "controller.metadata",
+                "INFO",
+                "CONTROLLER_STARTED",
+                f"Controller metadata store initialized (epoch={self.epoch})",
+                details={"epoch": self.epoch, "database_path": str(path)},
+            )
         except BaseException:
             self.close()
             raise
@@ -230,7 +270,16 @@ class MetadataStore:
             db.execute("""UPDATE objects SET custom_metadata=?, modified_at=?,
                 metadata_revision=metadata_revision+1 WHERE object_id=?""",
                 (json.dumps(custom, allow_nan=False), modified.isoformat(), str(object_id)))
-            return self._manifest(db, self._object(db, object_id))
+            result = self._manifest(db, self._object(db, object_id))
+        self.log_event(
+            "controller.metadata",
+            "INFO",
+            "METADATA_PATCHED",
+            f"Updated metadata for object {object_id} (revision={result.metadata_revision}, keys={sorted(updates)})",
+            object_id=object_id,
+            details={"metadata_revision": result.metadata_revision, "updated_keys": sorted(updates)},
+        )
+        return result
 
     def list_objects(self) -> list[ObjectSummary]:
         with self.transaction() as db:
@@ -262,6 +311,14 @@ class MetadataStore:
                        (identity.worker_id, str(identity.storage_id), str(identity.boot_id)))
             db.execute("INSERT OR IGNORE INTO worker_boots VALUES (?,?)",
                        (identity.worker_id, str(identity.boot_id)))
+        self.log_event(
+            "controller.metadata",
+            "INFO",
+            "WORKER_REGISTERED",
+            f"Worker {identity.worker_id} registered (boot_id={identity.boot_id}, epoch={self.epoch})",
+            worker_id=identity.worker_id,
+            details={"storage_id": str(identity.storage_id), "boot_id": str(identity.boot_id), "epoch": self.epoch},
+        )
 
     def workers(self) -> list[dict]:
         with self._lock:
@@ -275,6 +332,7 @@ class MetadataStore:
                     or worker["boot_id"] != str(heartbeat.boot_id)):
                 raise conflict("registration_required", "Register this worker boot first")
             acknowledged = []
+            new_reports = []
             for report in heartbeat.integrity_reports:
                 previous = db.execute("SELECT * FROM integrity_reports WHERE report_id=?",
                                       (str(report.report_id),)).fetchone()
@@ -297,11 +355,28 @@ class MetadataStore:
                 if known and not previous:
                     db.execute("INSERT OR REPLACE INTO placement_faults VALUES (?,?,?)",
                                (str(report.chunk_id), heartbeat.worker_id, report.outcome))
+                if not previous:
+                    new_reports.append((report, bool(known)))
                 acknowledged.append(report.report_id)
             db.execute("""UPDATE workers SET free_bytes=?, last_heartbeat_at=?,
                 state='RECONCILING' WHERE worker_id=?""",
                        (heartbeat.free_bytes, utc_now(), heartbeat.worker_id))
         # Only return acknowledgements after COMMIT has succeeded.
+        for report, known in new_reports:
+            self.log_event(
+                "controller.metadata",
+                "WARNING",
+                "INTEGRITY_REPORT_RECEIVED",
+                (
+                    f"Integrity fault reported by {heartbeat.worker_id}: chunk {report.chunk_id} "
+                    f"(object {report.object_id}) outcome={report.outcome}"
+                    + (" [queued for repair]" if known else " [not active]")
+                ),
+                object_id=report.object_id,
+                chunk_id=report.chunk_id,
+                worker_id=heartbeat.worker_id,
+                details={"report_id": str(report.report_id), "outcome": report.outcome, "known_active": known},
+            )
         return acknowledged
 
     def _next_sequence(self, db) -> int:
@@ -403,6 +478,24 @@ class MetadataStore:
             if deficient:
                 raise conflict("incomplete_upload", "Every chunk needs two durable distinct placements")
             db.execute("UPDATE objects SET state = 'ACTIVE' WHERE object_id = ?", (str(object_id),))
+            manifest = self._manifest(db, self._object(db, object_id))
+        self.log_event(
+            "controller.metadata",
+            "INFO",
+            "UPLOAD_PUBLISHED",
+            (
+                f"Object {object_id} ({manifest.name}, {manifest.size_bytes} bytes, "
+                f"{manifest.chunk_count} chunks) published ACTIVE"
+            ),
+            object_id=object_id,
+            details={
+                "name": manifest.name,
+                "size_bytes": manifest.size_bytes,
+                "chunk_count": manifest.chunk_count,
+                "sha256": manifest.checksum.value,
+                "placements": {str(c.chunk_id): list(c.locations) for c in manifest.chunks},
+            },
+        )
 
     def begin_deletion(self, object_id: UUID, worker_ids: tuple[str, ...], *,
                        public: bool = False) -> dict:
@@ -429,7 +522,15 @@ class MetadataStore:
                     (SELECT chunk_id FROM chunks WHERE object_id=?)""", (str(object_id),))
             db.execute("""UPDATE integrity_reports SET pending=0 WHERE chunk_id IN
                 (SELECT chunk_id FROM chunks WHERE object_id=?)""", (str(object_id),))
-            return op
+        self.log_event(
+            "controller.metadata",
+            "INFO",
+            "DELETE_STARTED",
+            f"Deletion started for object {object_id} (public={public}, op_seq={op['operation_sequence']})",
+            object_id=object_id,
+            details={"public": public, "operation_id": op["operation_id"], "operation_sequence": op["operation_sequence"]},
+        )
+        return op
 
     def pending_operations(self) -> list[dict]:
         with self._lock:
@@ -488,8 +589,9 @@ class MetadataStore:
                 raise conflict("receipt_mismatch", "Cleanup receipt does not match current intent/boot")
             db.execute("UPDATE cleanup SET acknowledged=1 WHERE object_id=? AND worker_id=?",
                        (str(receipt.object_id), receipt.worker_id))
-            if not db.execute("SELECT 1 FROM cleanup WHERE object_id=? AND acknowledged=0",
-                              (str(receipt.object_id),)).fetchone():
+            completed = not db.execute("SELECT 1 FROM cleanup WHERE object_id=? AND acknowledged=0",
+                                       (str(receipt.object_id),)).fetchone()
+            if completed:
                 db.execute("UPDATE objects SET state='DELETED' WHERE object_id=?",
                            (str(receipt.object_id),))
                 db.execute("UPDATE operations SET state='DONE' WHERE object_id=?",
@@ -497,6 +599,23 @@ class MetadataStore:
                 db.execute("""DELETE FROM replicas WHERE chunk_id IN
                     (SELECT chunk_id FROM chunks WHERE object_id=?)""",
                            (str(receipt.object_id),))
+        self.log_event(
+            "controller.metadata",
+            "INFO",
+            "WORKER_CLEANUP_ACKNOWLEDGED",
+            f"Worker {receipt.worker_id} acknowledged cleanup for object {receipt.object_id}",
+            object_id=receipt.object_id,
+            worker_id=receipt.worker_id,
+            details={"operation_id": str(receipt.operation_id), "operation_sequence": receipt.operation_sequence},
+        )
+        if completed:
+            self.log_event(
+                "controller.metadata",
+                "INFO",
+                "DELETE_COMPLETED",
+                f"Object {receipt.object_id} fully deleted across all workers",
+                object_id=receipt.object_id,
+            )
 
     def worker_placements(self, worker_id: str) -> list[dict]:
         with self._lock:
@@ -578,6 +697,18 @@ class MetadataStore:
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO placement_faults VALUES (?,?,?)",
                        (str(chunk_id), worker_id, reason))
+            row = db.execute("SELECT object_id FROM chunks WHERE chunk_id = ?", (str(chunk_id),)).fetchone()
+            object_id = row["object_id"] if row else None
+        self.log_event(
+            "controller.metadata",
+            "WARNING",
+            "PLACEMENT_FAULT_RECORDED",
+            f"Marked chunk {chunk_id} on {worker_id} as faulty (reason: {reason})",
+            object_id=object_id,
+            chunk_id=chunk_id,
+            worker_id=worker_id,
+            details={"reason": reason},
+        )
 
     def faulty_placements(self) -> set[tuple[str, str]]:
         with self._lock:
@@ -597,3 +728,210 @@ class MetadataStore:
             cursor = db.execute("SELECT cursor FROM placement_rotation").fetchone()[0]
             db.execute("UPDATE placement_rotation SET cursor=?", ((cursor + 1) % 4,))
             return cursor
+
+    def log_event(
+        self,
+        component: str,
+        level: str,
+        event_type: str,
+        message: str,
+        *,
+        object_id: str | UUID | None = None,
+        chunk_id: str | UUID | None = None,
+        worker_id: str | None = None,
+        source_worker_id: str | None = None,
+        destination_worker_id: str | None = None,
+        details: dict | None = None,
+    ) -> int:
+        ts = utc_now()
+        level_norm = level.upper()
+        payload = json.dumps(details or {}, allow_nan=False, default=str)
+        log_id = -1
+        with self._lock:
+            if not self.closed:
+                with self.transaction() as db:
+                    cur = db.execute(
+                        """INSERT INTO event_logs (
+                            timestamp, level, component, event_type, message,
+                            object_id, chunk_id, worker_id, source_worker_id,
+                            destination_worker_id, details
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            ts,
+                            level_norm,
+                            component,
+                            event_type,
+                            message,
+                            str(object_id) if object_id is not None else None,
+                            str(chunk_id) if chunk_id is not None else None,
+                            worker_id,
+                            source_worker_id,
+                            destination_worker_id,
+                            payload,
+                        ),
+                    )
+                    log_id = int(cur.lastrowid)
+        emit_console(component, level_norm, event_type, message)
+        return log_id
+
+    def query_logs(
+        self,
+        *,
+        limit: int = 100,
+        level: str | None = None,
+        event_type: str | None = None,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        worker_id: str | None = None,
+        component: str | None = None,
+    ) -> list[dict]:
+        clauses = []
+        params: list = []
+        if level:
+            clauses.append("level = ?")
+            params.append(level.upper())
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if object_id:
+            clauses.append("object_id = ?")
+            params.append(str(object_id))
+        if chunk_id:
+            clauses.append("chunk_id = ?")
+            params.append(str(chunk_id))
+        if worker_id:
+            clauses.append("(worker_id = ? OR source_worker_id = ? OR destination_worker_id = ?)")
+            params.extend([worker_id, worker_id, worker_id])
+        if component:
+            clauses.append("component LIKE ?")
+            params.append(f"%{component}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        bounded = max(1, min(int(limit), 10_000))
+        params.append(bounded)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM event_logs {where} ORDER BY log_id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        result = []
+        for row in reversed(rows):
+            item = dict(row)
+            try:
+                item["details"] = json.loads(item["details"])
+            except ValueError:
+                pass
+            result.append(item)
+        return result
+
+    def record_repair(
+        self,
+        *,
+        chunk_id: str | UUID,
+        object_id: str | UUID,
+        source_worker_id: str | None,
+        destination_worker_id: str,
+        operation_id: str | UUID,
+        operation_sequence: int,
+        reason: str,
+    ) -> dict:
+        ts = utc_now()
+        with self.transaction() as db:
+            cur = db.execute(
+                """INSERT INTO chunk_repairs (
+                    chunk_id, object_id, source_worker_id, destination_worker_id,
+                    operation_id, operation_sequence, reason, repaired_at
+                ) VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    str(chunk_id),
+                    str(object_id),
+                    source_worker_id,
+                    destination_worker_id,
+                    str(operation_id),
+                    operation_sequence,
+                    reason,
+                    ts,
+                ),
+            )
+            repair_id = int(cur.lastrowid)
+        return {
+            "repair_id": repair_id,
+            "chunk_id": str(chunk_id),
+            "object_id": str(object_id),
+            "source_worker_id": source_worker_id,
+            "destination_worker_id": destination_worker_id,
+            "operation_id": str(operation_id),
+            "operation_sequence": operation_sequence,
+            "reason": reason,
+            "repaired_at": ts,
+        }
+
+    def list_repairs(
+        self,
+        *,
+        limit: int = 100,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        worker_id: str | None = None,
+    ) -> list[dict]:
+        clauses = []
+        params: list = []
+        if object_id:
+            clauses.append("object_id = ?")
+            params.append(str(object_id))
+        if chunk_id:
+            clauses.append("chunk_id = ?")
+            params.append(str(chunk_id))
+        if worker_id:
+            clauses.append("(source_worker_id = ? OR destination_worker_id = ?)")
+            params.extend([worker_id, worker_id])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        bounded = max(1, min(int(limit), 10_000))
+        params.append(bounded)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM chunk_repairs {where} ORDER BY repair_id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        repairs = []
+        for row in reversed(rows):
+            item = dict(row)
+            src = item["source_worker_id"] or "local-recovery"
+            item["message"] = (
+                f"Chunk {item['chunk_id']} (object {item['object_id']}) on "
+                f"{item['destination_worker_id']} was repaired from {src} "
+                f"(reason: {item['reason']}, op_seq: {item['operation_sequence']})"
+            )
+            repairs.append(item)
+        return repairs
+
+    def placement_repair_map(self, chunk_ids: list[str]) -> dict[tuple[str, str], dict]:
+        """Map (chunk_id, worker_id) to its repair record when the active replica came from a repair."""
+        if not chunk_ids:
+            return {}
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with self._lock:
+            rows = self._db.execute(
+                f"""SELECT cr.* FROM replicas r
+                    JOIN chunk_repairs cr
+                      ON cr.chunk_id = r.chunk_id
+                     AND cr.destination_worker_id = r.worker_id
+                     AND cr.operation_id = r.operation_id
+                    WHERE r.chunk_id IN ({placeholders})
+                    ORDER BY cr.repair_id ASC""",
+                chunk_ids,
+            ).fetchall()
+        return {(row["chunk_id"], row["destination_worker_id"]): dict(row) for row in rows}
+
+    def worker_fault_count(self, worker_id: str) -> int:
+        with self._lock:
+            return int(self._db.execute(
+                "SELECT COUNT(*) FROM placement_faults WHERE worker_id = ?", (worker_id,),
+            ).fetchone()[0])
+
+    def fault_reason(self, chunk_id: str | UUID, worker_id: str) -> str | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT reason FROM placement_faults WHERE chunk_id = ? AND worker_id = ?",
+                (str(chunk_id), worker_id),
+            ).fetchone()
+            return row["reason"] if row else None

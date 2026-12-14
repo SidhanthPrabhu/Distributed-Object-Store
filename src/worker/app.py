@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from common.errors import APIError, install_error_handlers
+from common.logs import configure_logging
 from common.models import (
     ChunkPutHeaders, ChunkReadHeaders, ChunkReceipt, MutationHeaders, TombstoneReceipt,
     TombstoneRequest, WireModel, WorkerInventory,
@@ -71,6 +72,7 @@ def parse_headers[Model: WireModel](
 
 def create_app(config: WorkerConfig | None = None, *,
                http_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    configure_logging()
     settings = config if config is not None else WorkerConfig.from_env()
 
     @asynccontextmanager
@@ -153,5 +155,29 @@ def create_app(config: WorkerConfig | None = None, *,
         if worker_id != store.identity.worker_id:
             raise APIError(404, "worker_not_found", "This worker has a different ID")
         return store.inventory()
+
+    @app.get("/internal/workers/{worker_id}/logs")
+    def worker_logs(
+        worker_id: str,
+        request: Request,
+        limit: int = 100,
+        level: str | None = None,
+        event_type: str | None = None,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        component: str | None = None,
+    ):
+        store = request.app.state.store
+        if worker_id != store.identity.worker_id:
+            raise APIError(404, "worker_not_found", "This worker has a different ID")
+        logs = store.query_logs(
+            limit=limit,
+            level=level,
+            event_type=event_type,
+            object_id=object_id,
+            chunk_id=chunk_id,
+            component=component,
+        )
+        return {"worker_id": worker_id, "count": len(logs), "logs": logs}
 
     return app

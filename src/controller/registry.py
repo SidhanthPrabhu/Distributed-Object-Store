@@ -22,6 +22,7 @@ class WorkerRegistry:
         self._reconciled: dict[str, tuple[str, str, int]] = {}
         self._revision: dict[str, int] = {}
         self._reports_more: set[str] = set()
+        self._observed_state: dict[str, WorkerState] = {}
         self._lock = RLock()
 
     def register(self, identity: WorkerRegistration) -> RegistrationResponse:
@@ -55,26 +56,43 @@ class WorkerRegistry:
             )
 
     def snapshot(self) -> list[dict]:
+        transitions: list[tuple[str, WorkerState | None, WorkerState]] = []
         with self._lock:
             now = self.clock()
             workers = self.store.workers()
             for worker in workers:
-                seen = self._last_seen.get(worker["worker_id"])
+                wid = worker["worker_id"]
+                seen = self._last_seen.get(wid)
                 state = WorkerState.RECONCILING
                 key = (worker["storage_id"], worker["boot_id"],
-                       self._revision.get(worker["worker_id"], 0))
-                if self._reconciled.get(worker["worker_id"]) == key:
+                       self._revision.get(wid, 0))
+                if self._reconciled.get(wid) == key:
                     state = WorkerState.HEALTHY
                 if seen is not None:
                     age = max(0.0, now - seen)
                     if age >= self.config.unavailable_after_seconds:
                         state = WorkerState.UNAVAILABLE
-                        self.invalidate(worker["worker_id"])
+                        self.invalidate(wid)
                     elif age >= self.config.suspect_after_seconds:
                         state = WorkerState.SUSPECT
-                        self.invalidate(worker["worker_id"])
+                        self.invalidate(wid)
                 worker["state"] = state
-            return workers
+                prev = self._observed_state.get(wid)
+                if prev != state:
+                    self._observed_state[wid] = state
+                    transitions.append((wid, prev, state))
+        for wid, prev, state in transitions:
+            level = "WARNING" if state in {WorkerState.SUSPECT, WorkerState.UNAVAILABLE} else "INFO"
+            old_label = prev.value if prev is not None else "UNKNOWN"
+            self.store.log_event(
+                "controller.registry",
+                level,
+                "WORKER_STATE_CHANGED",
+                f"Worker {wid} state changed: {old_label} -> {state.value}",
+                worker_id=wid,
+                details={"previous_state": old_label, "new_state": state.value},
+            )
+        return workers
 
     def eligible_worker_ids(self) -> list[str]:
         return [w["worker_id"] for w in self.snapshot() if w["state"] == WorkerState.HEALTHY]
