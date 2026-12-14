@@ -44,5 +44,11 @@ dist/
 # Local OS/editor files
 .DS_Store
 Thumbs.db
+*:Zone.Identifier
 *.swp
 *.swo
+
+# Local demo samples and scratch scripts
+12mb_sample.pdf
+Mini Distributed Cloud Object Store Project Report.pdf
+demo_commands.sh

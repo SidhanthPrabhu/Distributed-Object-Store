@@ -31,11 +31,41 @@ class Membership:
             )
         registration = RegistrationResponse.model_validate_json(response.raise_for_status().content)
         await run_in_threadpool(self.store.observe_controller_epoch, registration.controller_epoch)
+        await run_in_threadpool(
+            self.store.log_event,
+            "worker.membership",
+            "INFO",
+            "WORKER_REGISTERED_WITH_CONTROLLER",
+            (
+                f"Worker {self.store.identity.worker_id} registered with controller "
+                f"(epoch={registration.controller_epoch})"
+            ),
+            details={"controller_epoch": registration.controller_epoch},
+        )
         return registration
 
     async def _heartbeat(self) -> HeartbeatResponse | None:
         free_bytes = await run_in_threadpool(self.store.free_bytes)
         reports, more = await run_in_threadpool(self.store.integrity_batch)
+        if reports:
+            await run_in_threadpool(
+                self.store.log_event,
+                "worker.membership",
+                "WARNING",
+                "INTEGRITY_REPORT_SENT",
+                (
+                    f"Worker {self.store.identity.worker_id} sending {len(reports)} integrity report(s) "
+                    f"to controller: {[str(r.chunk_id) for r in reports]}"
+                ),
+                chunk_id=reports[0].chunk_id,
+                object_id=reports[0].object_id,
+                details={
+                    "reports": [
+                        {"report_id": str(r.report_id), "chunk_id": str(r.chunk_id), "outcome": r.outcome}
+                        for r in reports
+                    ]
+                },
+            )
         message = WorkerHeartbeat(
             **self.store.identity.model_dump(),
             free_bytes=free_bytes, integrity_reports=reports, integrity_reports_more=more,
@@ -66,7 +96,17 @@ class Membership:
                 if heartbeat is None or heartbeat.controller_epoch != registration.controller_epoch:
                     registration = None
                 else:
+                    was_ready = self.ready
                     self.ready = heartbeat.state == WorkerState.HEALTHY
+                    if self.ready != was_ready:
+                        await run_in_threadpool(
+                            self.store.log_event,
+                            "worker.membership",
+                            "INFO" if self.ready else "WARNING",
+                            "WORKER_READY_CHANGED",
+                            f"Worker {self.store.identity.worker_id} readiness changed: {was_ready} -> {self.ready} (state={heartbeat.state.value})",
+                            details={"ready": self.ready, "state": heartbeat.state.value},
+                        )
                     retry_delay = INITIAL_RETRY_DELAY
                     await asyncio.sleep(registration.heartbeat_interval_seconds)
                     continue

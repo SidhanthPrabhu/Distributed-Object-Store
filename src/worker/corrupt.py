@@ -5,10 +5,57 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 from hashlib import sha256
 from uuid import UUID
 
 from worker.config import WorkerConfig
+
+
+def _log_fault_injection(
+    config: WorkerConfig,
+    object_id: UUID,
+    chunk_id: UUID,
+    expected_sha256: str,
+    corrupted_sha256: str,
+) -> None:
+    """Best-effort record of injected corruption into the worker's SQLite event_logs."""
+    db_path = config.data_dir / "catalog.sqlite3"
+    try:
+        with closing(sqlite3.connect(db_path, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            cols = {row[1] for row in db.execute("PRAGMA table_info(event_logs)")}
+            if not cols:
+                return
+            ts = datetime.now(timezone.utc).isoformat()
+            msg = (
+                f"FAULT INJECTED on {config.worker_id}: flipped bit in chunk {chunk_id} "
+                f"(object {object_id}, expected={expected_sha256[:12]}..., corrupted={corrupted_sha256[:12]}...)"
+            )
+            details = json.dumps({
+                "expected_sha256": expected_sha256,
+                "corrupted_sha256": corrupted_sha256,
+            })
+            with db:
+                db.execute(
+                    """INSERT INTO event_logs (
+                        timestamp, level, component, event_type, message,
+                        object_id, chunk_id, worker_id, details
+                    ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ts,
+                        "WARNING",
+                        "worker.corrupt",
+                        "FAULT_INJECTED",
+                        msg,
+                        str(object_id),
+                        str(chunk_id),
+                        config.worker_id,
+                        details,
+                    ),
+                )
+    except sqlite3.Error:
+        pass
 
 
 def corrupt_chunk(config: WorkerConfig, object_id: UUID, chunk_id: UUID) -> dict:
@@ -34,8 +81,10 @@ def corrupt_chunk(config: WorkerConfig, object_id: UUID, chunk_id: UUID) -> dict
         file.write(changed)
         file.flush()
         os.fsync(file.fileno())
+    corrupted = sha256(changed + data[1:]).hexdigest()
+    _log_fault_injection(config, object_id, chunk_id, expected, corrupted)
     return {"object_id": str(object_id), "chunk_id": str(chunk_id), "worker_id": config.worker_id,
-            "expected_sha256": expected, "corrupted_sha256": sha256(changed + data[1:]).hexdigest()}
+            "expected_sha256": expected, "corrupted_sha256": corrupted}
 
 
 def main() -> None:

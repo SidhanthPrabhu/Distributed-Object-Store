@@ -16,6 +16,7 @@ Use the [CLI guide](docs/CLIENT-CLI.md) for upload, download, metadata, and insp
 | [Course and portfolio scope](PROJECT-SCOPE.md) | Chosen features, assignment coverage, later extensions, and viva preparation |
 | [Team plan](TEAM-PLAN.md) | Ownership, file boundaries, task cards A1–A6/B1–B6, milestones, and GitHub workflow |
 | [Progress tracker](docs/COURSE-TRACKER.md) | Actual task status, dependencies, evidence, demo sign-off, and decisions |
+| [Changelog](CHANGELOG.md) | Summary of changes and milestones completed across the repository |
 | [Course contract](docs/COURSE-CONTRACT.md) | Shared controller/worker messages and API behavior for parallel development |
 | [Architecture](docs/ARCHITECTURE.md) | Storage lifecycle, health, repair, and durable deletion |
 | [Controller foundation handoff](docs/CONTROLLER-FOUNDATION.md) | Early shared imports, configuration, and controller checks |

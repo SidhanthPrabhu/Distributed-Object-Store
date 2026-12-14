@@ -12,13 +12,19 @@ uv run --locked python -m client inspect "$object_id"
 uv run --locked python -m client download "$object_id" copy.bin --sha256 "$expected_sha256"
 uv run --locked python -m client delete "$object_id"
 uv run --locked python -m client status
+uv run --locked python -m client logs --include-workers --limit 100
+uv run --locked python -m client repairs
 ```
 
 Set `object_id` to the ID returned by upload. The optional `--sha256` argument takes the digest of the original file, for example from `shasum -a 256 sample.bin`. Download always checks the response length and prints the computed digest. It stages the download beside its destination and publishes the complete file after validation. Choose a destination that does not already exist.
 
 Commands write JSON to standard output on success. Controller errors go to standard error with the HTTP status, error code, and request ID when supplied. A pending deletion exits with an error so a script can distinguish it from complete cleanup.
 
-`inspect` shows the controller's recorded chunk placements. `health` checks controller readiness. `status` shows worker states, replication deficits, and queued, running, or blocked repair work. A worker that is returning can still appear in the manifest while the controller checks and retires extra copies.
+`inspect` shows the controller's recorded chunk placements. `health` checks controller readiness. `status` shows worker states, replication deficits, queued/running/blocked repair work, and `recent_repairs`. A worker that is returning can still appear in the manifest while the controller checks and retires extra copies.
+
+`download` also displays `used_repaired_chunks`, `message`, `download_log_id`, and `chunk_sources` when returned by the controller, showing which worker served each chunk and whether it came from a repaired copy or an original replica.
+
+`logs` prints persisted SQLite `event_logs` (filterable by `--limit`, `--level`, `--event-type`, `--object-id`, `--chunk-id`, `--worker`, `--component`, `--include-workers`, and `--format text|json`). `repairs` prints persisted SQLite `chunk_repairs` records. To inspect SQLite logs directly without a running controller (including inside containers), run `python -m common.logs --db /data/metadata.sqlite3` (or `--db /data/catalog.sqlite3` on a worker).
 
 ## Checks
 

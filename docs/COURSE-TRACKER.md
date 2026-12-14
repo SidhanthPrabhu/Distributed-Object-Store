@@ -1,6 +1,6 @@
 # Course implementation tracker
 
-Last updated 18 November 2026. **C0–C4 are DONE.** The repository owner confirmed both C0/C1 reviews on 9 November 2026. Owners are role labels until GitHub handles are added. Update this file as implementation proceeds and link to commits, issues, or check results.
+Last updated 14 December 2026. **C0–C4 are DONE** (plus post-release observability: SQLite event logs, repair notifications, and download chunk provenance). The repository owner confirmed both C0/C1 reviews on 9 November 2026. Owners are role labels until GitHub handles are added. Update this file as implementation proceeds and link to commits, issues, or check results.
 
 Allowed statuses: **TODO**, **IN PROGRESS**, **IN REVIEW**, **BLOCKED**, **DONE**. A card becomes DONE only after its acceptance checks pass and the other person reviews it. A blocker must name the missing dependency or failing behavior.
 
@@ -62,5 +62,6 @@ Also verify restart persistence, boundary/empty files, invalid input, both copie
 | 2026-11-08 | Stable role labels in the team plan and tracker | Keep the controller and worker/deployment responsibilities clear |
 | 2026-11-08 | Compiled assignment checklist plus named PDF page/section references | Make assignment coverage readable without ambiguous section-symbol shorthand |
 | 2026-11-10 | Preserve direct custom-key PATCH map, including system-looking custom keys | Owner confirmed the handoff shape; custom keys cannot overwrite system fields. No worker protocol, schema or dependency change. |
+| 2026-12-14 | Add SQLite `event_logs` (controller & workers) and `chunk_repairs` table, stdout logging, repair notices, and download chunk provenance headers | Make chunk/worker repairs and download sources (repaired chunk vs. original replica) verifiable at all times via API, CLI (`logs`/`repairs`/`download`), and offline SQLite viewer (`python -m common.logs`). Verified with 198 passing tests and live Docker Compose corruption/repair run. |
 
-See [task cards and workflow](../TEAM-PLAN.md), [wire contract](COURSE-CONTRACT.md), and [scope](../PROJECT-SCOPE.md).
+See [task cards and workflow](../TEAM-PLAN.md), [changelog](../CHANGELOG.md), [wire contract](COURSE-CONTRACT.md), and [scope](../PROJECT-SCOPE.md).

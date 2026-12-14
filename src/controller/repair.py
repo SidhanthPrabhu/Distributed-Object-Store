@@ -56,6 +56,7 @@ class Repairs:
                         for w in WORKER_IDS],
             "replication_deficits": deficits,
             "repairs": repairs,
+            "recent_repairs": self.store.list_repairs(limit=20),
         }
 
     async def read(self, chunk, worker_id, *, require_healthy=True) -> bytes:
@@ -78,6 +79,7 @@ class Repairs:
 
     async def recover_write(self, chunk, worker_id, token):
         """An exact journaled write survived an uncertain reply or a restart."""
+        source = worker_id
         try:
             data = await self.read(chunk, worker_id, require_healthy=False)
         except APIError:
@@ -85,12 +87,37 @@ class Repairs:
             candidates = [p["worker_id"] for p in self.store.active_chunk_placements()
                           if p["chunk_id"] == chunk["chunk_id"] and p["worker_id"] in eligible
                           and p["reason"] is None and p["retirement_id"] is None]
-            _, data = await self.find_source(chunk, candidates)
+            source, data = await self.find_source(chunk, candidates)
         # Never publish solely from an inventory claim. A new receipt fences
         # both the previous controller epoch and a possibly superseded worker boot.
         op = self.store.create_put_intent(UUID(chunk["object_id"]), UUID(chunk["chunk_id"]),
                                           worker_id, repair=True, renew=True)
         await self.transfers.write_chunk(op, data, token, require_healthy=False)
+        repair = self.store.record_repair(
+            chunk_id=chunk["chunk_id"],
+            object_id=chunk["object_id"],
+            source_worker_id=source,
+            destination_worker_id=worker_id,
+            operation_id=op["operation_id"],
+            operation_sequence=op["operation_sequence"],
+            reason="recovered_repair_write",
+        )
+        self.store.log_event(
+            "controller.repair",
+            "INFO",
+            "CHUNK_REPAIRED",
+            (
+                f"CHUNK REPAIRED: chunk {chunk['chunk_id']} (object {chunk['object_id']}) on "
+                f"{worker_id} was repaired via write recovery from {source} "
+                f"(op_seq={op['operation_sequence']}). Subsequent downloads can be built from this repaired chunk."
+            ),
+            object_id=chunk["object_id"],
+            chunk_id=chunk["chunk_id"],
+            worker_id=worker_id,
+            source_worker_id=source,
+            destination_worker_id=worker_id,
+            details=repair,
+        )
 
     async def restore(self, chunk, placements, available, healthy):
         sources = [p["worker_id"] for p in available]
@@ -103,12 +130,71 @@ class Repairs:
         existing = {p["worker_id"] for p in placements}
         destination = min(candidates, key=lambda w: (w not in existing, w))
         self.running["destination"] = destination
+        fault_reason = self.store.fault_reason(chunk["chunk_id"], destination)
+        reason = fault_reason or ("worker_outage" if destination not in existing else "missing_replica")
         source, data = await self.find_source(chunk, sources)
         self.running["source"] = source
+        self.store.log_event(
+            "controller.repair",
+            "INFO",
+            "REPAIR_STARTED",
+            (
+                f"Starting repair of chunk {chunk['chunk_id']} (object {chunk['object_id']}): "
+                f"copying from {source} -> {destination} (reason={reason})"
+            ),
+            object_id=chunk["object_id"],
+            chunk_id=chunk["chunk_id"],
+            worker_id=destination,
+            source_worker_id=source,
+            destination_worker_id=destination,
+            details={"reason": reason, "in_place": destination in existing},
+        )
         token = self.registry.reconciliation_token(destination)
         op = self.store.create_put_intent(UUID(chunk["object_id"]), UUID(chunk["chunk_id"]),
                                           destination, repair=True)
         await self.transfers.write_chunk(op, data, token)
+        repair = self.store.record_repair(
+            chunk_id=chunk["chunk_id"],
+            object_id=chunk["object_id"],
+            source_worker_id=source,
+            destination_worker_id=destination,
+            operation_id=op["operation_id"],
+            operation_sequence=op["operation_sequence"],
+            reason=reason,
+        )
+        self.store.log_event(
+            "controller.repair",
+            "INFO",
+            "CHUNK_REPAIRED",
+            (
+                f"CHUNK REPAIRED: chunk {chunk['chunk_id']} (object {chunk['object_id']}) on "
+                f"{destination} was repaired from {source} (reason={reason}, op_seq={op['operation_sequence']}). "
+                f"Subsequent downloads can be built from this repaired chunk."
+            ),
+            object_id=chunk["object_id"],
+            chunk_id=chunk["chunk_id"],
+            worker_id=destination,
+            source_worker_id=source,
+            destination_worker_id=destination,
+            details=repair,
+        )
+        remaining_faults = self.store.worker_fault_count(destination)
+        if remaining_faults == 0:
+            self.store.log_event(
+                "controller.repair",
+                "INFO",
+                "WORKER_REPAIRED",
+                (
+                    f"WORKER REPAIRED: {destination} has been repaired and has no remaining faulty placements "
+                    f"(latest repaired chunk={chunk['chunk_id']}, source={source}, reason={reason})"
+                ),
+                object_id=chunk["object_id"],
+                chunk_id=chunk["chunk_id"],
+                worker_id=destination,
+                source_worker_id=source,
+                destination_worker_id=destination,
+                details={"remaining_faults": 0, "reason": reason, "in_place": destination in existing},
+            )
 
     async def trim(self, chunk, placements, available, healthy):
         # Keep two verified copies before issuing any remote DELETE. Prefer
@@ -136,6 +222,19 @@ class Repairs:
         if response.status_code != 204 or tokens[target] != self.registry.reconciliation_token(target):
             raise APIError(503, "retirement_pending", "Excess worker did not confirm current retirement")
         self.store.finish_retirement(op)
+        self.store.log_event(
+            "controller.repair",
+            "INFO",
+            "REPLICA_RETIRED",
+            (
+                f"REPLICA RETIRED: excess copy of chunk {chunk['chunk_id']} (object {chunk['object_id']}) "
+                f"retired from {target}; active copies kept on {keep} (op_seq={op['operation_sequence']})"
+            ),
+            object_id=chunk["object_id"],
+            chunk_id=chunk["chunk_id"],
+            worker_id=target,
+            details={"kept_workers": keep, "operation_sequence": op["operation_sequence"]},
+        )
 
     async def run_once(self) -> None:
         _, healthy, jobs = self.snapshot()
@@ -159,7 +258,21 @@ class Repairs:
             delay = 2 ** min(attempts - 1, 3)
             self.failures[cid] = (attempts, monotonic() + delay,
                                   {**self.running, "state": "blocked", "error_reason": exc.code})
-            logger.debug("Repair of %s is waiting (%s)", cid, exc.code)
+            self.store.log_event(
+                "controller.repair",
+                "WARNING",
+                "REPAIR_BLOCKED",
+                (
+                    f"Repair of chunk {cid} (object {chunk['object_id']}) blocked: {exc.code} "
+                    f"(attempt={attempts}, retry_in={delay}s)"
+                ),
+                object_id=chunk["object_id"],
+                chunk_id=cid,
+                worker_id=self.running.get("destination"),
+                source_worker_id=self.running.get("source"),
+                destination_worker_id=self.running.get("destination"),
+                details={"error_code": exc.code, "attempt": attempts, "retry_delay_seconds": delay},
+            )
         else:
             self.failures.pop(cid, None)
         finally:

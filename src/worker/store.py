@@ -1,5 +1,6 @@
 """Durable local placements. One worker process owns each volume."""
 
+import json
 import logging
 import os
 import shutil
@@ -9,10 +10,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from uuid import UUID, uuid4
 
 from common.errors import APIError
+from common.logs import emit_console
 from common.models import (
     ChunkPutHeaders, ChunkReadHeaders, ChunkReceipt, IntegrityReport, InventoryChunk,
     MutationHeaders, TombstoneReceipt, TombstoneRequest, WorkerIdentity, WorkerInventory,
@@ -75,6 +77,19 @@ CREATE TABLE IF NOT EXISTS tombstone_history (
     operation_sequence INTEGER PRIMARY KEY,
     FOREIGN KEY (object_id, generation) REFERENCES object_tombstones(object_id, generation)
 );
+CREATE TABLE IF NOT EXISTS event_logs (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL,
+    component TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    message TEXT NOT NULL,
+    object_id TEXT,
+    chunk_id TEXT,
+    worker_id TEXT,
+    details TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS worker_event_logs_ts ON event_logs(timestamp DESC, log_id DESC);
 """
 
 
@@ -88,14 +103,16 @@ def sync_directory(path: Path) -> None:
 
 class ChunkStore:
     def __init__(self, config: WorkerConfig):
-        self._lock = Lock()
+        self._lock = RLock()
         self.scan_degraded = False
+        self._closed = False
         self._max_length = config.chunk_size_bytes
         self._chunks = config.data_dir / "chunks"
         self._chunks.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(config.data_dir / "catalog.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
+            self._db.execute("PRAGMA busy_timeout = 5000")
             self._db.execute("PRAGMA journal_mode = WAL")
             self._db.execute("PRAGMA synchronous = FULL")
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -115,12 +132,111 @@ class ChunkStore:
             sync_directory(config.data_dir.parent)
             self._recover_tombstones()
             self._recover()
+            self.log_event(
+                "worker.store",
+                "INFO",
+                "WORKER_STARTED",
+                f"Worker {config.worker_id} store initialized (storage_id={worker['storage_id']}, boot_id={self.identity.boot_id})",
+                details={"storage_id": str(worker["storage_id"]), "boot_id": str(self.identity.boot_id)},
+            )
         except BaseException:
+            self._closed = True
             self._db.close()
             raise
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._db.close()
+
+    def log_event(
+        self,
+        component: str,
+        level: str,
+        event_type: str,
+        message: str,
+        *,
+        object_id: str | UUID | None = None,
+        chunk_id: str | UUID | None = None,
+        details: dict | None = None,
+    ) -> int:
+        ts = datetime.now(timezone.utc).isoformat()
+        level_norm = level.upper()
+        payload = json.dumps(details or {}, allow_nan=False, default=str)
+        worker_id = self.identity.worker_id
+        log_id = -1
+        with self._lock:
+            if not self._closed:
+                try:
+                    with self._db:
+                        cur = self._db.execute(
+                            """INSERT INTO event_logs (
+                                timestamp, level, component, event_type, message,
+                                object_id, chunk_id, worker_id, details
+                            ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (
+                                ts,
+                                level_norm,
+                                component,
+                                event_type,
+                                message,
+                                str(object_id) if object_id is not None else None,
+                                str(chunk_id) if chunk_id is not None else None,
+                                worker_id,
+                                payload,
+                            ),
+                        )
+                        log_id = int(cur.lastrowid)
+                except sqlite3.Error:
+                    logger.warning("Failed to persist worker log entry (%s)", event_type)
+        emit_console(component, level_norm, event_type, message)
+        return log_id
+
+    def query_logs(
+        self,
+        *,
+        limit: int = 100,
+        level: str | None = None,
+        event_type: str | None = None,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        component: str | None = None,
+    ) -> list[dict]:
+        clauses = []
+        params: list = []
+        if level:
+            clauses.append("level = ?")
+            params.append(level.upper())
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if object_id:
+            clauses.append("object_id = ?")
+            params.append(str(object_id))
+        if chunk_id:
+            clauses.append("chunk_id = ?")
+            params.append(str(chunk_id))
+        if component:
+            clauses.append("component LIKE ?")
+            params.append(f"%{component}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        bounded = max(1, min(int(limit), 10_000))
+        params.append(bounded)
+        with self._access():
+            rows = self._db.execute(
+                f"SELECT * FROM event_logs {where} ORDER BY log_id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        result = []
+        for row in reversed(rows):
+            item = dict(row)
+            try:
+                item["details"] = json.loads(item["details"])
+            except ValueError:
+                pass
+            result.append(item)
+        return result
 
     @contextmanager
     def _access(self) -> Iterator[None]:
@@ -246,6 +362,8 @@ class ChunkStore:
                 state, _ = self._check_file(self._path(key), row["length_bytes"], row["expected_sha256"])
             except OSError:
                 state = "read_error"
+            previous_state = row["state"]
+            new_report_id = None
             with self._db:
                 if state == "valid":
                     self._db.execute("UPDATE placements SET state='valid', last_verified_at=? WHERE chunk_id=?",
@@ -257,9 +375,33 @@ class ChunkStore:
                     if not self._db.execute("SELECT 1 FROM scan_faults WHERE chunk_id=?", (key,)).fetchone():
                         report = IntegrityReport(report_id=uuid4(), chunk_id=key, object_id=row["object_id"],
                                                  generation=row["generation"], observed_at=now, outcome=state)
+                        new_report_id = str(report.report_id)
                         self._db.execute("INSERT INTO scan_faults VALUES (?,?,?,0)",
-                                         (key, str(report.report_id), report.model_dump_json()))
+                                         (key, new_report_id, report.model_dump_json()))
                 self._db.execute("UPDATE scan_cursor SET chunk_id=? WHERE singleton=1", (key,))
+            if state != "valid" and new_report_id is not None:
+                self.log_event(
+                    "worker.store",
+                    "WARNING",
+                    "SCAN_FAULT_DETECTED",
+                    (
+                        f"Background scan on {self.identity.worker_id} detected {state} chunk {key} "
+                        f"(object {row['object_id']}, report_id={new_report_id})"
+                    ),
+                    object_id=row["object_id"],
+                    chunk_id=key,
+                    details={"outcome": state, "report_id": new_report_id, "previous_state": previous_state},
+                )
+            elif state == "valid" and previous_state != "valid":
+                self.log_event(
+                    "worker.store",
+                    "INFO",
+                    "SCAN_RECOVERED",
+                    f"Background scan on {self.identity.worker_id} verified chunk {key} is now valid (was {previous_state})",
+                    object_id=row["object_id"],
+                    chunk_id=key,
+                    details={"previous_state": previous_state},
+                )
 
     def integrity_batch(self) -> tuple[list[IntegrityReport], bool]:
         with self._access():
@@ -273,6 +415,13 @@ class ChunkStore:
             with self._access(), self._db:
                 self._db.executemany("UPDATE scan_faults SET acknowledged=1 WHERE report_id=?",
                                      [(str(report_id),) for report_id in ids])
+            self.log_event(
+                "worker.store",
+                "INFO",
+                "INTEGRITY_REPORT_ACKNOWLEDGED",
+                f"Controller acknowledged {len(ids)} integrity report(s) from {self.identity.worker_id}",
+                details={"report_ids": [str(rid) for rid in ids]},
+            )
 
     @staticmethod
     def _check_file(path: Path, length: int, digest: str) -> tuple[str, bytes]:
@@ -361,6 +510,7 @@ class ChunkStore:
                 if (row["length_bytes"], row["expected_sha256"]) != expected:
                     raise APIError(409, "identity_conflict", "Chunk content identity cannot change")
 
+            previous_state = row["state"] if row is not None else None
             if retry and row["state"] != "pending_put":
                 # A completed operation can only be replayed against a checked copy.
                 self._read_checked(key, *expected)
@@ -373,6 +523,43 @@ class ChunkStore:
                     os.fsync(staged.fileno())
                 sync_directory(self._chunks)
                 self._publish(key)
+                if previous_state in {"corrupt", "missing"}:
+                    self.log_event(
+                        "worker.store",
+                        "INFO",
+                        "CHUNK_REPAIRED_ON_WORKER",
+                        (
+                            f"WORKER CHUNK REPAIRED: {self.identity.worker_id} replaced {previous_state} "
+                            f"chunk {key} (object {headers.object_id}, {headers.length_bytes} bytes, "
+                            f"op_seq={headers.operation_sequence})"
+                        ),
+                        object_id=headers.object_id,
+                        chunk_id=key,
+                        details={
+                            "previous_state": previous_state,
+                            "length_bytes": headers.length_bytes,
+                            "sha256": headers.sha256,
+                            "operation_sequence": headers.operation_sequence,
+                        },
+                    )
+                else:
+                    self.log_event(
+                        "worker.store",
+                        "INFO",
+                        "CHUNK_PUT_STORED",
+                        (
+                            f"Stored chunk {key} (object {headers.object_id}, {headers.length_bytes} bytes, "
+                            f"op_seq={headers.operation_sequence}) on {self.identity.worker_id}"
+                        ),
+                        object_id=headers.object_id,
+                        chunk_id=key,
+                        details={
+                            "length_bytes": headers.length_bytes,
+                            "sha256": headers.sha256,
+                            "operation_sequence": headers.operation_sequence,
+                            "retry": retry,
+                        },
+                    )
 
             return ChunkReceipt(
                 **headers.model_dump(), **self.identity.model_dump(), chunk_id=chunk_id, durable=True,
@@ -382,8 +569,24 @@ class ChunkStore:
         state, data = self._check_file(self._path(key), length, digest)
         self._set_state(key, state)
         if state == "missing":
+            self.log_event(
+                "worker.store",
+                "WARNING",
+                "CHUNK_READ_FAULT",
+                f"Read check on {self.identity.worker_id} failed: chunk {key} is missing",
+                chunk_id=key,
+                details={"outcome": "missing"},
+            )
             raise APIError(404, "chunk_missing", "Chunk file is missing")
         if state == "corrupt":
+            self.log_event(
+                "worker.store",
+                "WARNING",
+                "CHUNK_READ_FAULT",
+                f"Read check on {self.identity.worker_id} failed: chunk {key} is corrupt (SHA-256 or length mismatch)",
+                chunk_id=key,
+                details={"outcome": "corrupt", "expected_sha256": digest, "expected_length": length},
+            )
             raise APIError(409, "chunk_corrupt", "Chunk file failed length or checksum validation")
         return data
 
@@ -399,7 +602,17 @@ class ChunkStore:
                 raise APIError(409, "identity_conflict", "Read expectations do not match the catalog")
             if row["state"] == "pending_put":
                 raise APIError(503, "storage_unavailable", "Chunk publication is incomplete")
-            return self._read_checked(key, headers.length_bytes, headers.sha256)
+            data = self._read_checked(key, headers.length_bytes, headers.sha256)
+            self.log_event(
+                "worker.store",
+                "INFO",
+                "CHUNK_GET_SERVED",
+                f"Served verified chunk {key} ({headers.length_bytes} bytes) from {self.identity.worker_id}",
+                object_id=row["object_id"],
+                chunk_id=key,
+                details={"length_bytes": headers.length_bytes, "sha256": headers.sha256},
+            )
+            return data
 
     def delete(self, chunk_id: UUID, headers: MutationHeaders) -> None:
         key = str(chunk_id)
@@ -410,6 +623,15 @@ class ChunkStore:
                 self._begin(key, headers, "delete", None, None)
             if not retry or row["state"] != "retired":
                 self._retire(key)
+                self.log_event(
+                    "worker.store",
+                    "INFO",
+                    "CHUNK_RETIRED",
+                    f"Retired chunk {key} (object {headers.object_id}, op_seq={headers.operation_sequence}) on {self.identity.worker_id}",
+                    object_id=headers.object_id,
+                    chunk_id=key,
+                    details={"operation_sequence": headers.operation_sequence},
+                )
 
     def tombstone(self, object_id: UUID, headers: TombstoneRequest) -> TombstoneReceipt:
         key = str(object_id), str(headers.generation)
@@ -463,6 +685,14 @@ class ChunkStore:
                         )
             if fence is None or not fence["cleanup_complete"]:
                 self._finish_tombstone(*key)
+                self.log_event(
+                    "worker.store",
+                    "INFO",
+                    "TOMBSTONE_APPLIED",
+                    f"Applied tombstone cleanup for object {object_id} on {self.identity.worker_id} (op_seq={sequence})",
+                    object_id=object_id,
+                    details={"generation": str(headers.generation), "operation_sequence": sequence},
+                )
             return TombstoneReceipt(
                 object_id=object_id, **headers.model_dump(), **self.identity.model_dump(),
                 cleanup_complete=True,

@@ -12,8 +12,9 @@ from python_multipart.exceptions import MultipartParseError
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 
-from common.config import ControllerConfig
+from common.config import ControllerConfig, WORKER_IDS
 from common.errors import APIError, install_error_handlers
+from common.logs import configure_logging
 from common.models import (
     HeartbeatResponse, ObjectList, ObjectMetadata, RegistrationResponse, WorkerHeartbeat, WorkerRegistration,
 )
@@ -40,6 +41,7 @@ def custom_metadata(raw) -> dict:
 
 def create_app(config: ControllerConfig | None = None, *,
                http_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    configure_logging()
     settings = config if config is not None else ControllerConfig.from_env()
 
     @asynccontextmanager
@@ -137,6 +139,78 @@ def create_app(config: ControllerConfig | None = None, *,
     @app.get("/api/v1/admin/status")
     async def storage_status(request: Request):
         return request.app.state.transfers.repairs.status()
+
+    @app.get("/api/v1/admin/logs")
+    async def admin_logs(
+        request: Request,
+        limit: int = 100,
+        level: str | None = None,
+        event_type: str | None = None,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        worker_id: str | None = None,
+        component: str | None = None,
+        include_workers: bool = False,
+    ):
+        bounded_limit = max(1, min(limit, 10_000))
+        logs = request.app.state.store.query_logs(
+            limit=bounded_limit,
+            level=level,
+            event_type=event_type,
+            object_id=object_id,
+            chunk_id=chunk_id,
+            worker_id=worker_id,
+            component=component,
+        )
+        if include_workers:
+            worker_logs: list[dict] = []
+            targets = [worker_id] if worker_id in WORKER_IDS else list(WORKER_IDS)
+            params: dict[str, str | int] = {"limit": bounded_limit}
+            if level:
+                params["level"] = level
+            if event_type:
+                params["event_type"] = event_type
+            if object_id:
+                params["object_id"] = object_id
+            if chunk_id:
+                params["chunk_id"] = chunk_id
+            if component:
+                params["component"] = component
+            client = request.app.state.http_client
+            for wid in targets:
+                try:
+                    async with asyncio.timeout(2.0):
+                        resp = await client.get(
+                            f"{settings.worker_addresses[wid]}/internal/workers/{wid}/logs",
+                            params=params,
+                        )
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        for entry in payload.get("logs", []):
+                            entry.setdefault("worker_id", wid)
+                            worker_logs.append(entry)
+                except (httpx.HTTPError, TimeoutError, ValueError):
+                    continue
+            combined = sorted(logs + worker_logs, key=lambda e: (e.get("timestamp", ""), e.get("log_id", 0)))
+            logs = combined[-bounded_limit:]
+        return {"count": len(logs), "logs": logs}
+
+    @app.get("/api/v1/admin/repairs")
+    async def admin_repairs(
+        request: Request,
+        limit: int = 100,
+        object_id: str | None = None,
+        chunk_id: str | None = None,
+        worker_id: str | None = None,
+    ):
+        bounded_limit = max(1, min(limit, 10_000))
+        repairs = request.app.state.store.list_repairs(
+            limit=bounded_limit,
+            object_id=object_id,
+            chunk_id=chunk_id,
+            worker_id=worker_id,
+        )
+        return {"count": len(repairs), "repairs": repairs}
 
     @app.get("/api/v1/objects/{object_id}/metadata", response_model=ObjectMetadata)
     def metadata(object_id: UUID, request: Request):

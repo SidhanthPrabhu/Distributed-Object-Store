@@ -6,6 +6,7 @@ No worker-provided hash can enter an authoritative manifest.
 """
 
 import asyncio
+import json
 import logging
 import tempfile
 from datetime import datetime, timezone
@@ -34,11 +35,13 @@ def unavailable(code="storage_unavailable", message="Required storage is unavail
 class VerifiedDownload(StreamingResponse):
     """Own the anonymous spool until success, disconnect, or send failure."""
 
-    def __init__(self, file, manifest, release):
+    def __init__(self, file, manifest, release, extra_headers: dict[str, str] | None = None):
         self.file = file
         self.release = release
-        super().__init__(self.blocks(), media_type=manifest.content_type,
-                         headers={"Content-Length": str(manifest.size_bytes)})
+        headers = {"Content-Length": str(manifest.size_bytes)}
+        if extra_headers:
+            headers.update(extra_headers)
+        super().__init__(self.blocks(), media_type=manifest.content_type, headers=headers)
 
     async def blocks(self):
         while data := self.file.read(64 * 1024):
@@ -124,6 +127,25 @@ class Transfers:
         except APIError:
             raise unavailable("invalid_receipt", "Storage receipt does not match current intent") from None
         self.registry.consume_capacity(worker_id, len(data))
+        self.store.log_event(
+            "controller.transfers",
+            "INFO",
+            "CHUNK_WRITTEN",
+            (
+                f"Durable chunk {chunk_id} (object {op['object_id']}, {len(data)} bytes) "
+                f"written to {worker_id} (op_seq={op['operation_sequence']})"
+            ),
+            object_id=op["object_id"],
+            chunk_id=chunk_id,
+            worker_id=worker_id,
+            destination_worker_id=worker_id,
+            details={
+                "length_bytes": len(data),
+                "sha256": op["sha256"],
+                "operation_id": op["operation_id"],
+                "operation_sequence": op["operation_sequence"],
+            },
+        )
 
     async def cleanup_worker(self, worker_id, token, object_id=None):
         for need in self.store.pending_cleanup():
@@ -206,18 +228,21 @@ class Transfers:
                 await self.repairs.recover_write(authority, worker_id, token)
         placements = {p["chunk_id"]: p for p in self.store.worker_placements(worker_id)}
         verified = []
+        faulty = []
         for chunk_id, placement in placements.items():
             if placement["state"] != "ACTIVE":
                 continue
             entry = entries.get(chunk_id)
             if entry is None:
                 self.store.placement_fault(UUID(chunk_id), worker_id, "inventory_missing")
+                faulty.append(chunk_id)
                 continue
             try:
                 await self.checked_chunk(worker_id, placement["generation"], chunk_id,
                                          placement["size_bytes"], placement["sha256"])
             except APIError:
                 self.store.placement_fault(UUID(chunk_id), worker_id, "reconciliation_read_failed")
+                faulty.append(chunk_id)
             else:
                 verified.append(chunk_id)
         if self.registry.reconciliation_token(worker_id) != token:
@@ -227,6 +252,17 @@ class Transfers:
         self.store.confirm_placements(worker_id, verified)
         if not self.registry.mark_reconciled(worker_id, token):
             raise unavailable("stale_operation", "Worker changed during reconciliation")
+        self.store.log_event(
+            "controller.transfers",
+            "INFO",
+            "WORKER_RECONCILED",
+            (
+                f"Worker {worker_id} reconciled and marked HEALTHY "
+                f"(verified_chunks={len(verified)}, faulty_chunks={len(faulty)})"
+            ),
+            worker_id=worker_id,
+            details={"verified_chunks": len(verified), "faulty_chunks": faulty},
+        )
 
     async def maintenance_once(self):
         async with self.lock:
@@ -241,7 +277,18 @@ class Transfers:
                     self.reconciliation_errors.pop(worker_id, None)
                 except (APIError, ValidationError) as exc:
                     self.registry.invalidate(worker_id)
-                    self.reconciliation_errors[worker_id] = getattr(exc, "code", "invalid_receipt")
+                    code = getattr(exc, "code", "invalid_receipt")
+                    prev = self.reconciliation_errors.get(worker_id)
+                    self.reconciliation_errors[worker_id] = code
+                    if prev != code:
+                        self.store.log_event(
+                            "controller.transfers",
+                            "WARNING",
+                            "WORKER_RECONCILIATION_FAILED",
+                            f"Worker {worker_id} reconciliation failed ({code})",
+                            worker_id=worker_id,
+                            details={"error_code": code},
+                        )
 
     async def run(self):
         loop = asyncio.get_running_loop()
@@ -297,6 +344,22 @@ class Transfers:
             except ValidationError:
                 raise APIError(400, "invalid_request", "Invalid upload metadata") from None
             self.store.create_upload(manifest)
+            self.store.log_event(
+                "controller.transfers",
+                "INFO",
+                "UPLOAD_STARTED",
+                (
+                    f"Upload started for object {manifest.object_id} "
+                    f"({manifest.name}, {manifest.size_bytes} bytes, {manifest.chunk_count} chunks)"
+                ),
+                object_id=manifest.object_id,
+                details={
+                    "name": manifest.name,
+                    "size_bytes": manifest.size_bytes,
+                    "chunk_count": manifest.chunk_count,
+                    "sha256": manifest.checksum.value,
+                },
+            )
             try:
                 await file.seek(0)
                 for chunk in chunks:
@@ -315,10 +378,18 @@ class Transfers:
                     raise unavailable("stale_operation", "Placement eligibility changed before publication")
                 self.store.publish_upload(manifest.object_id)
                 return self.store.get_manifest(manifest.object_id)
-            except BaseException:
+            except BaseException as exc:
                 # This durable terminal fence covers replies lost after remote PUT,
                 # cancellation, malformed receipts and controller shutdown. A crash
                 # before this transaction is handled by startup recovery.
+                self.store.log_event(
+                    "controller.transfers",
+                    "WARNING",
+                    "UPLOAD_ABORTED",
+                    f"Upload aborted for object {manifest.object_id} ({getattr(exc, 'code', type(exc).__name__)})",
+                    object_id=manifest.object_id,
+                    details={"error": getattr(exc, "code", type(exc).__name__)},
+                )
                 self.store.begin_deletion(manifest.object_id, WORKER_IDS)
                 for worker in self.store.workers():
                     self.registry.invalidate(worker["worker_id"])
@@ -332,13 +403,31 @@ class Transfers:
                 raise unavailable("temporary_capacity", "Download temporary storage quota is exhausted")
             self.temp_bytes += manifest.size_bytes
             file = None
+            chunk_sources: list[dict] = []
+            self.store.log_event(
+                "controller.transfers",
+                "INFO",
+                "DOWNLOAD_STARTED",
+                (
+                    f"Download started for object {manifest.object_id} "
+                    f"({manifest.name}, {manifest.size_bytes} bytes, {manifest.chunk_count} chunks)"
+                ),
+                object_id=manifest.object_id,
+                details={"name": manifest.name, "size_bytes": manifest.size_bytes, "chunk_count": manifest.chunk_count},
+            )
             try:
                 file = tempfile.TemporaryFile(dir=self.config.temporary_directory)
                 digest = sha256()
+                repair_map = self.store.placement_repair_map([str(c.chunk_id) for c in manifest.chunks])
                 for chunk in manifest.chunks:
                     data = None
+                    chosen_worker = None
                     faults = self.store.faulty_placements()
-                    for worker_id in chunk.locations:
+                    ordered_locations = sorted(
+                        chunk.locations,
+                        key=lambda w: ((str(chunk.chunk_id), w) not in repair_map, w),
+                    )
+                    for worker_id in ordered_locations:
                         if (worker_id not in self.registry.eligible_worker_ids()
                                 or (str(chunk.chunk_id), worker_id) in faults):
                             continue
@@ -350,23 +439,129 @@ class Transfers:
                                     or token != self.registry.reconciliation_token(worker_id)):
                                 continue
                             data = candidate
+                            chosen_worker = worker_id
                             break
-                        except APIError:
+                        except APIError as exc:
+                            self.store.log_event(
+                                "controller.transfers",
+                                "WARNING",
+                                "DOWNLOAD_CHUNK_READ_FAILED",
+                                (
+                                    f"Failed reading chunk {chunk.ordinal} ({chunk.chunk_id}) from {worker_id} "
+                                    f"({exc.code}); attempting fallback replica"
+                                ),
+                                object_id=manifest.object_id,
+                                chunk_id=chunk.chunk_id,
+                                worker_id=worker_id,
+                                details={"ordinal": chunk.ordinal, "error_code": exc.code},
+                            )
                             self.store.placement_fault(chunk.chunk_id, worker_id, "download_read_failed")
-                    if data is None:
+                    if data is None or chosen_worker is None:
                         raise unavailable("no_valid_copy", "No valid copy of a required chunk is readable")
+                    repair_info = repair_map.get((str(chunk.chunk_id), chosen_worker))
+                    source_entry = {
+                        "ordinal": chunk.ordinal,
+                        "chunk_id": str(chunk.chunk_id),
+                        "worker_id": chosen_worker,
+                        "repaired": repair_info is not None,
+                        "repaired_from": repair_info["source_worker_id"] if repair_info else None,
+                        "repaired_at": repair_info["repaired_at"] if repair_info else None,
+                        "repair_reason": repair_info["reason"] if repair_info else None,
+                        "available_locations": list(chunk.locations),
+                    }
+                    chunk_sources.append(source_entry)
+                    if repair_info is not None:
+                        read_msg = (
+                            f"Download chunk {chunk.ordinal} ({chunk.chunk_id}) built from REPAIRED copy on "
+                            f"{chosen_worker} (repaired from {repair_info['source_worker_id'] or 'recovery'}, "
+                            f"reason={repair_info['reason']}, repaired_at={repair_info['repaired_at']})"
+                        )
+                    else:
+                        read_msg = (
+                            f"Download chunk {chunk.ordinal} ({chunk.chunk_id}) built from original replica on "
+                            f"{chosen_worker}"
+                        )
+                    self.store.log_event(
+                        "controller.transfers",
+                        "INFO",
+                        "DOWNLOAD_CHUNK_READ",
+                        read_msg,
+                        object_id=manifest.object_id,
+                        chunk_id=chunk.chunk_id,
+                        worker_id=chosen_worker,
+                        source_worker_id=repair_info["source_worker_id"] if repair_info else None,
+                        details=source_entry,
+                    )
                     file.write(data)
                     digest.update(data)
                 if file.tell() != manifest.size_bytes or digest.hexdigest() != manifest.checksum.value:
                     raise unavailable("object_corrupt", "Complete object verification failed")
                 if self.store.object_state(object_id) != "ACTIVE":
                     raise APIError(404, "object_not_found", "Object not found")
+                repaired_used = [s for s in chunk_sources if s["repaired"]]
+                if repaired_used:
+                    repaired_desc = "; ".join(
+                        f"chunk {s['ordinal']} ({s['chunk_id']}) from {s['worker_id']} "
+                        f"(repaired from {s['repaired_from'] or 'recovery'}, reason={s['repair_reason']})"
+                        for s in repaired_used
+                    )
+                    summary = (
+                        f"Built using {len(repaired_used)}/{len(chunk_sources)} REPAIRED chunk(s): {repaired_desc}"
+                    )
+                else:
+                    summary = (
+                        f"Built using {len(chunk_sources)}/{len(chunk_sources)} original replica chunk(s) "
+                        f"(no repaired chunks used)"
+                    )
+                log_id = self.store.log_event(
+                    "controller.transfers",
+                    "INFO",
+                    "DOWNLOAD_COMPLETED",
+                    f"Download verified for object {manifest.object_id} ({manifest.name}): {summary}",
+                    object_id=manifest.object_id,
+                    details={
+                        "name": manifest.name,
+                        "size_bytes": manifest.size_bytes,
+                        "sha256": manifest.checksum.value,
+                        "used_repaired_chunks": bool(repaired_used),
+                        "repaired_chunk_count": len(repaired_used),
+                        "total_chunks": len(chunk_sources),
+                        "summary": summary,
+                        "chunk_sources": chunk_sources,
+                    },
+                )
+                extra_headers = {
+                    "X-Download-Used-Repaired-Chunk": "true" if repaired_used else "false",
+                    "X-Download-Log-ID": str(log_id),
+                    "X-Download-Summary": summary[:512].replace("\r", " ").replace("\n", " "),
+                }
+                encoded_sources = json.dumps(chunk_sources, separators=(",", ":"))
+                if len(encoded_sources) <= 4096:
+                    extra_headers["X-Download-Chunk-Sources"] = encoded_sources
+                else:
+                    extra_headers["X-Download-Chunk-Sources-Truncated"] = "true"
                 file.seek(0)
-                return VerifiedDownload(file, manifest, lambda: self.release_temp(manifest.size_bytes))
+                return VerifiedDownload(
+                    file,
+                    manifest,
+                    lambda: self.release_temp(manifest.size_bytes),
+                    extra_headers=extra_headers,
+                )
             except BaseException as exc:
                 if file is not None:
                     file.close()
                 self.release_temp(manifest.size_bytes)
+                self.store.log_event(
+                    "controller.transfers",
+                    "WARNING",
+                    "DOWNLOAD_FAILED",
+                    (
+                        f"Download failed for object {manifest.object_id}: "
+                        f"{getattr(exc, 'code', type(exc).__name__)}"
+                    ),
+                    object_id=manifest.object_id,
+                    details={"error": getattr(exc, "code", type(exc).__name__)},
+                )
                 if isinstance(exc, OSError):
                     raise unavailable("temporary_storage_unavailable", "Download temporary storage failed") from None
                 raise
