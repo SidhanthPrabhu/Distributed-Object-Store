@@ -1,16 +1,23 @@
-FROM ghcr.io/astral-sh/uv:0.13.7 AS uv
-FROM python:3.12-slim
+FROM golang:1.24-alpine AS builder
 
-COPY --from=uv /uv /usr/local/bin/uv
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ cmd/
+COPY internal/ internal/
+
+RUN mkdir -p /out && CGO_ENABLED=0 GOOS=linux go build -o /out/ \
+    ./cmd/controller \
+    ./cmd/worker \
+    ./cmd/client \
+    ./cmd/logs \
+    ./cmd/corrupt \
+    ./cmd/healthcheck \
+    ./cmd/inspect-db
+
+FROM alpine:3.21
+
 WORKDIR /app
-ENV UV_PYTHON_DOWNLOADS=never \
-    UV_LINK_MODE=copy \
-    PATH="/app/.venv/bin:${PATH}" \
-    PYTHONUNBUFFERED=1
+COPY --from=builder /out/* /usr/local/bin/
 
-COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
-COPY src/ src/
-RUN uv sync --locked --no-dev --no-editable
-
-CMD ["uvicorn", "controller.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/usr/local/bin/controller"]

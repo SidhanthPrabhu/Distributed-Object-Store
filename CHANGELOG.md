@@ -2,6 +2,22 @@
 
 All notable changes and milestones in this repository.
 
+## 2026-12-14 — Full Translation to Go (`go-v1`)
+
+- **Complete Python-to-Go 1.24 rewrite**:
+  - Replaced the Python application (`src/`, `tests/`, `scripts/`, `pyproject.toml`, `uv.lock`) with Go module `course-distributed-object-store` (`go.mod`, `go.sum`, `modernc.org/sqlite`, `github.com/google/uuid`) preserving full wire-protocol, SQLite schema, error-envelope, logging, and CLI parity.
+  - Organized packages under `internal/common`, `internal/controller`, `internal/worker`, `internal/client`, and `internal/integration`, with 9 standalone executables under `cmd/` (`controller`, `worker`, `client`, `logs`, `corrupt`, `healthcheck`, `inspect-db`, `walkthrough`, `check-a4`).
+- **Container & documentation updates**:
+  - Updated `Dockerfile` to a multi-stage `golang:1.24-alpine` → `alpine:3.21` build producing static `CGO_ENABLED=0` binaries in `/usr/local/bin/`.
+  - Updated `compose.yaml` and `README.md` to run the compiled Go services and CLIs.
+- **Code review & hardening**:
+  - Unified service startup/shutdown via `common.ServeHTTP` so both `controller` and `worker` cleanly close SQLite WAL state and exit non-zero on server bind/listen failures.
+  - Hardened `ChunkStore.FreeBytes()` against signed `int64` overflow, enforced `common.NoRedirect` on all outbound HTTP clients, rejected explicit `:0` ports in `common.NormalizeOrigin`, inherited `WorkerRegistry.Clock` in `Repairs`, added `Sync()` before atomic `os.Link` on client downloads, and ensured UTF-8 rune-safe truncation for `X-Download-Summary`.
+  - Consolidated duplicated SQLite `event_logs`, `chunk_repairs`, and worker `placements` query builders, JSON/header/limit helpers, and removed dead code.
+- **Verification**:
+  - `go vet ./...`, `go build ./cmd/...` (all 9 binaries), and `docker compose config --quiet` pass cleanly.
+  - Full race-enabled suite (`go test -v -race -count=1 ./...`) passes **198 tests** (1 opt-in live test skipped), plus live `TestC2ObjectLifecycle` passes against a compiled 5-node cluster (**199/199 tests passing**).
+
 ## 2026-12-14 — SQLite Event Logs, Repair Visibility & Download Provenance
 
 - **Durable SQLite logging**:

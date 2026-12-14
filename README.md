@@ -1,12 +1,26 @@
 # Distributed Object Store
 
-This course project stores binary objects across four persistent workers behind one REST controller. It splits objects into 1 MB chunks, keeps two copies, and verifies SHA-256 on reads. C0–C4 are complete. The tested code is tagged `course-v1` at commit `4eb9979`. The [tracker](docs/COURSE-TRACKER.md#joint-milestone-gates) records both teammates' independent demo runs and the final sign-off.
+This course project stores binary objects across four persistent workers behind one REST controller, written in Go. It splits objects into 1 MB chunks, keeps two copies, and verifies SHA-256 on reads. C0–C4 are complete. The [tracker](docs/COURSE-TRACKER.md#joint-milestone-gates) records both teammates' independent demo runs and the final sign-off.
 
 Start the services and check readiness:
 
 ```bash
 docker compose up -d --build --wait
 docker compose run --rm client health
+```
+
+Run the Go test suite locally:
+
+```bash
+go test -race ./...
+```
+
+Run the local CLI or demo tools directly with Go:
+
+```bash
+go run ./cmd/client --help
+go run ./cmd/logs --help
+go run ./cmd/walkthrough --help
 ```
 
 Use the [CLI guide](docs/CLIENT-CLI.md) for upload, download, metadata, and inspection commands. Use the [course walkthrough](docs/DEMO.md) for the six demonstrations.

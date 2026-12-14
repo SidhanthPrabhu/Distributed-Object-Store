@@ -1,1 +1,0 @@
-"""Single-controller course implementation."""

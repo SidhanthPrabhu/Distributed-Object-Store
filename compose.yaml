@@ -2,7 +2,7 @@ x-service: &service
   build: .
   image: course-distributed-object-store:local
   healthcheck:
-    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).close()"]
+    test: ["CMD", "/usr/local/bin/healthcheck"]
     interval: 5s
     timeout: 3s
     retries: 5
@@ -10,7 +10,7 @@ x-service: &service
 
 x-worker: &worker
   <<: *service
-  command: ["uvicorn", "worker.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+  command: ["/usr/local/bin/worker"]
   depends_on:
     controller:
       condition: service_healthy
@@ -69,7 +69,7 @@ services:
     profiles: [client]
     build: .
     image: course-distributed-object-store:local
-    entrypoint: ["python", "-m", "client", "--url", "http://controller:8000"]
+    entrypoint: ["/usr/local/bin/client", "--url", "http://controller:8000"]
     command: ["--help"]
 
 volumes:
